@@ -119,7 +119,12 @@ pgsodium_derive_helper (unsigned long long subkey_id,
 	return result;
 }
 
-PGDLLEXPORT void        _PG_init (void);
+/*
+ * Use the mobile-specific alias pgsodium_PG_init instead of _PG_init.
+ * This avoids conflicts with other extensions that also define _PG_init
+ * (like plpgsql) when statically linked.
+ */
+PGDLLEXPORT void        pgsodium_PG_init (void);
 
 /* Random data */
 

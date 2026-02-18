@@ -101,8 +101,25 @@ pgsodium_object_relabel (const ObjectAddress * object, const char *seclabel)
 }
 
 
+/*
+ * Track if pgsodium has been initialized to prevent double-init
+ */
+static bool pgsodium_initialized = false;
+static bool pgsodium_label_provider_registered = false;
+
+/*
+ * Use the mobile-specific alias pgsodium_PG_init instead of _PG_init.
+ * This avoids conflicts with other extensions that also define _PG_init
+ * (like plpgsql) when statically linked.
+ *
+ * IMPORTANT: On mobile (iOS/Android), this function may be called during
+ * different phases of PostgreSQL initialization. We must guard against:
+ * 1. Being called before TopMemoryContext is initialized
+ * 2. Being called multiple times
+ * 3. Being called during initdb (before backend is ready)
+ */
 void
-_PG_init (void)
+pgsodium_PG_init (void)
 {
 	FILE       *fp;
 	char       *secret_buf = NULL;
@@ -111,19 +128,86 @@ _PG_init (void)
 	char       *path;
 	char        sharepath[MAXPGPATH];
 
-	if (sodium_init () == -1)
+	fprintf(stderr, "[pgsodium] ========================================\n");
+	fprintf(stderr, "[pgsodium] pgsodium_PG_init() ENTERED\n");
+	fprintf(stderr, "[pgsodium]   pgsodium_initialized=%d\n", pgsodium_initialized);
+	fprintf(stderr, "[pgsodium]   pgsodium_label_provider_registered=%d\n", pgsodium_label_provider_registered);
+	fprintf(stderr, "[pgsodium]   TopMemoryContext=%p\n", (void*)TopMemoryContext);
+	fprintf(stderr, "[pgsodium]   process_shared_preload_libraries_in_progress=%d\n",
+			process_shared_preload_libraries_in_progress);
+	fflush(stderr);
+
+	/*
+	 * Initialize libsodium if not already done.
+	 * sodium_init() is safe to call multiple times - it returns 1 if already initialized.
+	 * We track our own flag to avoid redundant log messages.
+	 */
+	if (!pgsodium_initialized)
 	{
-		elog (ERROR,
-			"_PG_init: sodium_init() failed cannot initialize pgsodium");
-		return;
+		if (sodium_init () == -1)
+		{
+			fprintf(stderr, "[pgsodium] ERROR: sodium_init() failed\n");
+			fflush(stderr);
+			elog (ERROR,
+				"_PG_init: sodium_init() failed cannot initialize pgsodium");
+			return;
+		}
+		fprintf(stderr, "[pgsodium] sodium_init() succeeded\n");
+		fflush(stderr);
+		pgsodium_initialized = true;
+	}
+	else
+	{
+		fprintf(stderr, "[pgsodium] libsodium already initialized, skipping sodium_init()\n");
+		fflush(stderr);
 	}
 
-	/* Security label provider hook */
-	register_label_provider ("pgsodium", pgsodium_object_relabel);
+	/*
+	 * CRITICAL: Only register the security label provider if TopMemoryContext
+	 * is initialized. register_label_provider() uses MemoryContextSwitchTo()
+	 * which will crash if TopMemoryContext is NULL.
+	 *
+	 * On mobile, this function may be called during initdb before the full
+	 * PostgreSQL backend is ready. We defer label provider registration
+	 * until we're sure the memory system is initialized.
+	 *
+	 * This function may be called multiple times:
+	 * 1. During initdb (TopMemoryContext may be NULL) - defer registration
+	 * 2. During CREATE EXTENSION pgsodium (TopMemoryContext valid) - register now
+	 */
+	if (TopMemoryContext != NULL && !pgsodium_label_provider_registered)
+	{
+		fprintf(stderr, "[pgsodium] TopMemoryContext is valid, registering label provider...\n");
+		fprintf(stderr, "[pgsodium] Calling register_label_provider('pgsodium', %p)...\n",
+				(void*)pgsodium_object_relabel);
+		fflush(stderr);
+
+		register_label_provider ("pgsodium", pgsodium_object_relabel);
+		pgsodium_label_provider_registered = true;
+
+		fprintf(stderr, "[pgsodium] register_label_provider() completed successfully\n");
+		fflush(stderr);
+	}
+	else if (TopMemoryContext == NULL)
+	{
+		fprintf(stderr, "[pgsodium] WARNING: TopMemoryContext is NULL - deferring label provider registration\n");
+		fprintf(stderr, "[pgsodium] This is expected during early initialization (e.g., initdb)\n");
+		fflush(stderr);
+	}
+	else
+	{
+		fprintf(stderr, "[pgsodium] Label provider already registered, skipping\n");
+		fflush(stderr);
+	}
 
 	// we're done if not preloaded
 	if (!process_shared_preload_libraries_in_progress)
+	{
+		fprintf(stderr, "[pgsodium] Not in preload mode, returning early (this is OK)\n");
+		fprintf(stderr, "[pgsodium] ========================================\n");
+		fflush(stderr);
 		return;
+	}
 
     // Variable to enable/disable event trigger
 	DefineCustomBoolVariable("pgsodium.enable_event_trigger",
@@ -203,4 +287,8 @@ _PG_init (void)
 	sodium_memzero (secret_buf, secret_len);
 	free (secret_buf);
 	elog (LOG, "pgsodium primary server secret key loaded");
+
+	fprintf(stderr, "[pgsodium] Preload initialization complete - secret key loaded\n");
+	fprintf(stderr, "[pgsodium] ========================================\n");
+	fflush(stderr);
 }
